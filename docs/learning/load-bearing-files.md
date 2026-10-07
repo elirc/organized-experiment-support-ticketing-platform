@@ -16,7 +16,7 @@
 
 ## `src/lib/middleware/withRole.ts`
 - What it does: applies capability checks after authentication succeeds.
-- What calls it: route handlers for ticket updates, assignment, SLAs, and rules.
+- What calls it: route handlers for ticket creation, ticket updates, assignment, SLAs, and rules (8 call sites; `grep -rn "withRole(request" src/app`).
 - What it calls: `withAuth()` and `hasCapability()` from `src/lib/auth/permissions.ts`.
 - What would break or become insecure if wrong: customers could reach admin actions or staff could mutate data outside their role.
 - What a junior engineer would likely miswrite here: checking role after the handler already started its work.
@@ -44,7 +44,7 @@
 
 ## `src/repositories/ticketRepository.ts`
 - What it does: issues the actual Prisma queries for ticket reads and writes.
-- What calls it: `TicketService`, `EscalationService`, and tests through the visibility helper.
+- What calls it: `TicketService` and `EscalationService`. No test calls this class; `src/tests/dataIsolation.test.ts` tests the pure `buildVisibleTicketWhere()` helper it uses, and `src/tests/status-transition.test.ts` replaces it with an in-memory fake.
 - What it calls: Prisma Client and `buildVisibleTicketWhere()` from `src/domain/ticketVisibility.ts`.
 - What would break or become insecure if wrong: data isolation would fail, and timing mutations could accidentally masquerade as status changes.
 - What a junior engineer would likely miswrite here: filtering by the wrong ownership column or mixing ticket comments into ticket lifecycle writes.
@@ -76,3 +76,36 @@
 - What it calls: `useMe()`, `useTickets()`, `useCreateTicket()`, and `TicketCard`.
 - What would break or become insecure if wrong: the UI could become the place where business rules are duplicated or faked.
 - What a junior engineer would likely miswrite here: making the component decide authorization or data-scoping rules instead of just calling hooks.
+
+---
+
+# Senior review table
+
+One row per load-bearing file: what a senior reviewer would flag today, with evidence. Finding IDs (F1-F11) refer to `docs/architecture/README.md`.
+
+| File | Lines | Verdict | What to flag | Evidence |
+| --- | --- | --- | --- | --- |
+| `prisma/schema.prisma` | 189 | **Blocker** | Five one-sided relations and two ambiguous double relations to `SupportGroup` (F2). `RuleAction` unused. No index on `Ticket.createdById` or the due-date columns | `:86,134-140,152-158,32-36,98-99` |
+| `src/lib/middleware/withAuth.ts` | 58 | Sound logic, unusable contract | Returns `NextResponse \| AuthContext`; callers cannot reliably tell them apart (F1) | `:24-57`, `:33,39,44` |
+| `src/lib/middleware/withRole.ts` | 34 | **Blocker** | `"error" in auth` never true, so line 27 throws on a 401 (F1) | `:23,27` |
+| All 12 route guards | – | **Blocker** | The same `"error" in auth` pattern | `grep -rn '"error" in auth' src/app` |
+| `src/domain/ticketVisibility.ts` | 25 | Good | Fails closed for groupless staff. Its customer branch disagrees with `mayReadTicket()` (F6) | `:16-18,24` |
+| `src/lib/auth/permissions.ts` | 75 | Needs work | 6 of 11 capabilities unused; `ADMIN` and `MANAGER` lists identical; customer direct read requires group equality | `:22-51,74` |
+| `src/repositories/supportGroupRepository.ts` | 25 | Fine | `listAll()` unused | `:19` |
+| `src/services/ticketService.ts` | 292 | Needs work | No transactions (F10); lossy timestamps (F11); staff can file into any group; group-only assign clears the assignee; no status guard on assign | `:71,110-131,149-151,200,224-228` |
+| `src/repositories/ticketRepository.ts` | 115 | Needs work | `updateStatus` has no status predicate (F10); the overdue query ignores `escalatedAt` and `firstResponseAt` (F4, F5); `updateDueDates` unused | `:49-57,92-101,70-78` |
+| `src/services/ruleService.ts` | 191 | **Security** | No group scoping for managers (F7); escalation targets not group-checked; no list/update/deactivate for escalation rules | `:69-76,153-170` |
+| `src/services/escalationService.ts` | 94 | **Correctness** | Threshold ignored (F3), first-response breach skipped (F4), not idempotent (F5), silent skips, no `try` per ticket | `:36-37,46,54-65` |
+| `src/lib/auth/session.ts` | 37 | Good | `Secure` only in production is a deliberate dev convenience | `:26` |
+| `src/lib/http/handleServiceError.ts` | 36 | Needs work | Leaks raw `Error.message` with 500 (F9); Prisma `P2002` not mapped to 409 | `:31-32` |
+| `src/repositories/slaPolicyRepository.ts` | 39 | Needs work | `isActive` ignored on lookup (F8) | `:12-19` |
+| `src/components/dashboard/Dashboard.tsx` | 169 | Fine for a demo | The group is a free-text "Support group ID" field; there are no group or user pickers | `:109` |
+| `src/components/dashboard/TicketCard.tsx` | 102 | Needs work | Shows staff-only actions to customers; never renders mutation errors; Resolve is offered on `NEW` tickets, where it always fails | `:46-63,91-94` |
+
+Line counts come from `wc -l`. To reproduce them: `git ls-files <file> | xargs wc -l`.
+
+## If you could fix only three things
+
+1. **F1:** replace every `"error" in auth` with `auth instanceof Response`, or return a tagged union. This is mechanical, touches 13 lines, and restores correct 401/403 everywhere.
+2. **F2:** add the missing back-relations with named `@relation`s so the schema validates. Nothing else can be tested end to end until this is done.
+3. **F3 + F5:** pick the most severe rule already due, and skip tickets whose `escalatedAt` is after the deadline that triggered them. That turns the sweep into something you can safely run on a schedule.
